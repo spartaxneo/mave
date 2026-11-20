@@ -1,0 +1,19 @@
+# Ralph Loop Progress Tracker
+
+## Status: IN_PROGRESS
+Started at: 2026-11-21T04:05:00
+Current iteration: 1
+
+## Backlog & Execution Plan
+- [x] Task 1: Verify base build and VectorTests pass
+- [ ] Task 2: Implement Voice Command Mode (AX selection reader, Command Mode state in DictationController, in-place replacement)
+- [ ] Task 3: Implement Multi-Tier LLM Formatter (OpenAI/Ollama/LocalLLM-compatible HTTP formatter with fallback) & update Settings
+- [ ] Task 4: Implement Transcription History persistence and UI view in MainWindow
+- [ ] Task 5: Enhance Onboarding & Permissions guide in Settings/HUD
+- [ ] Task 6: Full verification, test suites, and strict concurrency check
+
+## Completed Tasks
+- Task 1: Fixed SDK pin in Makefile for macOS 26 SDK and verified all VectorTests pass cleanly.
+
+## Current Active Task
+Task 2: Implement Voice Command Mode (AX selection reader, Command Mode state in DictationController, in-place replacement)

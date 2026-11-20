@@ -10,6 +10,9 @@ CONFIG   := debug
 SCRATCH  := $(HOME)/Library/Caches/MurmurYouTubeBuild/scratch
 BUILD    := $(SCRATCH)/$(CONFIG)/$(EXEC)
 
+## Pin SDK to macOS 26 SDK to match platforms: [.macOS(.v26)] and avoid missing macro plugins in CLT.
+export SDKROOT ?= /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+
 ## The bundle is assembled and signed OUTSIDE this directory on purpose.
 ##
 ## This tree lives under ~/Desktop, which is iCloud/file-provider synced. The provider
@@ -32,12 +35,15 @@ ifeq ($(strip $(SIGN_ID)),)
 SIGN_ID := -
 endif
 
-.PHONY: all build app run install clean icon
+.PHONY: all build app run install clean icon test
 
 all: app
 
 build:
 	swift build -c $(CONFIG) --scratch-path "$(SCRATCH)"
+
+test:
+	swift test --scratch-path "$(SCRATCH)" --filter VectorTests -Xswiftc -load-plugin-library -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib
 
 ## Regenerates AppIcon.icns from Tools/makeicon.swift. Not a dependency of `app` — the
 ## icon rarely changes and rendering 10 PNGs on every build is wasted time.
