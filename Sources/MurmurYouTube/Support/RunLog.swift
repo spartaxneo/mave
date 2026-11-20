@@ -28,6 +28,9 @@ struct DictationRun: Codable, Sendable, Identifiable {
     /// decode with this nil rather than failing the whole line.
     var corrections: [AppliedCorrection]?
 
+    /// "dictation" or "command"
+    var mode: String?
+
     var realtimeFactor: Double { audioSeconds / max(processSeconds, 0.0001) }
     var characters: Int { text.count }
 
@@ -39,7 +42,8 @@ struct DictationRun: Codable, Sendable, Identifiable {
         processSeconds: Double,
         text: String,
         group: String? = nil,
-        corrections: [AppliedCorrection]? = nil
+        corrections: [AppliedCorrection]? = nil,
+        mode: String? = "dictation"
     ) {
         self.id = id
         self.date = date
@@ -49,6 +53,7 @@ struct DictationRun: Codable, Sendable, Identifiable {
         self.text = text
         self.group = group
         self.corrections = corrections
+        self.mode = mode
     }
 
     init(from decoder: any Decoder) throws {
@@ -61,6 +66,7 @@ struct DictationRun: Codable, Sendable, Identifiable {
         text = try container.decode(String.self, forKey: .text)
         group = try container.decodeIfPresent(String.self, forKey: .group)
         corrections = try container.decodeIfPresent([AppliedCorrection].self, forKey: .corrections)
+        mode = try container.decodeIfPresent(String.self, forKey: .mode)
     }
 }
 

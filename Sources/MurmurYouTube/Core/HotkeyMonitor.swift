@@ -56,10 +56,14 @@ final class HotkeyMonitor {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isPressed = false
+    private var isCommandPressed = false
 
     var key: PushToTalkKey = .rightOption
+    var commandKey: PushToTalkKey? = .fn
     var onPress: (() -> Void)?
     var onRelease: (() -> Void)?
+    var onCommandPress: (() -> Void)?
+    var onCommandRelease: (() -> Void)?
 
     /// - Returns: `false` if the tap couldn't be created — almost always missing Accessibility permission.
     @discardableResult
@@ -114,6 +118,7 @@ final class HotkeyMonitor {
         tap = nil
         runLoopSource = nil
         isPressed = false
+        isCommandPressed = false
     }
 
     // MARK: - Tap callback
@@ -126,14 +131,28 @@ final class HotkeyMonitor {
             return false
         }
 
-        guard type == .flagsChanged, keyCode == key.keyCode else { return false }
+        guard type == .flagsChanged else { return false }
 
-        let nowPressed = flags.contains(key.flag)
-        guard nowPressed != isPressed else { return false }
-        isPressed = nowPressed
+        // Check primary push-to-talk key
+        if keyCode == key.keyCode {
+            let nowPressed = flags.contains(key.flag)
+            guard nowPressed != isPressed else { return false }
+            isPressed = nowPressed
 
-        if nowPressed { onPress?() } else { onRelease?() }
+            if nowPressed { onPress?() } else { onRelease?() }
+            return key.shouldConsumeEvent
+        }
 
-        return key.shouldConsumeEvent
+        // Check command mode key
+        if let commandKey, commandKey != key, keyCode == commandKey.keyCode {
+            let nowPressed = flags.contains(commandKey.flag)
+            guard nowPressed != isCommandPressed else { return false }
+            isCommandPressed = nowPressed
+
+            if nowPressed { onCommandPress?() } else { onCommandRelease?() }
+            return commandKey.shouldConsumeEvent
+        }
+
+        return false
     }
 }

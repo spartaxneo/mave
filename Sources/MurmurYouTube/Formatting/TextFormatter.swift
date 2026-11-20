@@ -8,6 +8,13 @@ import Foundation
 /// is the point of keeping this behind a protocol.
 protocol TextFormatter: Sendable {
     func format(_ raw: String) async -> String
+    func executeCommand(instruction: String, text: String) async -> String
+}
+
+extension TextFormatter {
+    func executeCommand(instruction: String, text: String) async -> String {
+        await format(text)
+    }
 }
 
 /// Deterministic, zero-latency cleanup. Good enough to be useful on its own and always

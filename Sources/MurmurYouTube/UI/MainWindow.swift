@@ -12,6 +12,8 @@ struct MainWindow: View {
     @Bindable var controller: DictationController
 
     @State private var section: Section = .transcriptions
+    @State private var hasAX = Permissions.hasAccessibility
+    @State private var hasMic = Permissions.hasMicrophone
 
     enum Section: String, CaseIterable, Identifiable {
         case transcriptions
@@ -26,6 +28,10 @@ struct MainWindow: View {
             DS.Color.chassis.ignoresSafeArea()
 
             VStack(spacing: DS.Space.base) {
+                if !hasAX || !hasMic {
+                    PermissionsBanner(hasAX: $hasAX, hasMic: $hasMic)
+                }
+
                 TransportPanel(controller: controller)
 
                 sectionKeys
@@ -44,6 +50,13 @@ struct MainWindow: View {
             .padding(DS.Space.roomy)
         }
         .frame(minWidth: 720, minHeight: 520)
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                hasAX = Permissions.hasAccessibility
+                hasMic = Permissions.hasMicrophone
+            }
+        }
     }
 
     private var sectionKeys: some View {
@@ -66,6 +79,47 @@ struct MainWindow: View {
             Spacer()
             Vents(count: 8)
         }
+    }
+}
+
+private struct PermissionsBanner: View {
+    @Binding var hasAX: Bool
+    @Binding var hasMic: Bool
+
+    var body: some View {
+        HStack(spacing: DS.Space.snug) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(DS.Font.label)
+                .foregroundStyle(DS.Color.meterAmber)
+
+            Silkscreen(text: "Permissions required:", color: DS.Color.ink)
+
+            if !hasAX {
+                TransportKey(
+                    title: "Grant Accessibility",
+                    isEngaged: false,
+                    engagedColor: DS.Color.ink
+                ) {
+                    Permissions.openAccessibilitySettings()
+                }
+            }
+
+            if !hasMic {
+                TransportKey(
+                    title: "Grant Microphone",
+                    isEngaged: false,
+                    engagedColor: DS.Color.ink
+                ) {
+                    Permissions.openMicrophoneSettings()
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, DS.Space.base)
+        .padding(.vertical, DS.Space.snug)
+        .background(BrushedPanel())
+        .clipShape(RoundedRectangle(cornerRadius: DS.Radius.control))
     }
 }
 
@@ -161,7 +215,10 @@ private struct TranscriptionList: View {
         let all = store.runs.reversed().map { $0 }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return all }
-        return all.filter { $0.text.localizedStandardContains(trimmed) }
+        return all.filter {
+            $0.text.localizedStandardContains(trimmed) ||
+            $0.engine.localizedStandardContains(trimmed)
+        }
     }
 
     var body: some View {

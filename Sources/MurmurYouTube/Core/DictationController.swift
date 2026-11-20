@@ -44,6 +44,10 @@ final class DictationController {
     private(set) var transcript = ""
     /// Smoothed 0…1 mic level for the waveform.
     private(set) var level: Float = 0
+    /// Whether current utterance is a voice command modifying selected text.
+    private(set) var isCommandMode = false
+    /// Highlighted text captured at the start of command mode.
+    private(set) var commandTargetText: String?
 
     private let hotkey = HotkeyMonitor()
     private let capture = AudioCapture()
@@ -55,9 +59,19 @@ final class DictationController {
     /// Chosen per-utterance so the menu toggle applies to the very next hold.
     private var activeFormatter: any TextFormatter {
         if let formatter { return formatter }
-        return Settings.shared.smartCleanup
-            ? FoundationModelFormatter()
-            : RuleBasedFormatter()
+        guard Settings.shared.cleanupEnabled else { return PassthroughFormatter() }
+        switch Settings.shared.cleanupTier {
+        case .ruleBased:
+            return RuleBasedFormatter()
+        case .appleFoundation:
+            return FoundationModelFormatter()
+        case .customLLM:
+            return OpenAICompatibleFormatter(
+                endpoint: Settings.shared.customLLMEndpoint,
+                apiKey: Settings.shared.customLLMKey,
+                model: Settings.shared.customLLMModel
+            )
+        }
     }
 
     private var engine: (any TranscriptionEngine)?
@@ -89,8 +103,11 @@ final class DictationController {
     @discardableResult
     func activate() -> Bool {
         hotkey.key = Settings.shared.pushToTalkKey
-        hotkey.onPress = { [weak self] in self?.beginDictation() }
+        hotkey.commandKey = Settings.shared.commandModeKey
+        hotkey.onPress = { [weak self] in self?.beginDictation(commandMode: false) }
         hotkey.onRelease = { [weak self] in self?.endDictation() }
+        hotkey.onCommandPress = { [weak self] in self?.beginDictation(commandMode: true) }
+        hotkey.onCommandRelease = { [weak self] in self?.endDictation() }
         return hotkey.start()
     }
 
@@ -108,15 +125,10 @@ final class DictationController {
 
     // MARK: - Button-driven recording
 
-    /// Starts a recording from a Record button rather than the hotkey.
-    ///
-    /// Wispr Flow's hotkey is held down for the duration **only in compare mode**. Reaching
-    /// into another app is a comparison affordance; during ordinary dictation it would mean
-    /// every recording silently shipped your audio to a third party's servers.
     func startButtonRecording() {
         guard case .idle = state else { return }
         if Settings.shared.compareMode { WisprTrigger.press() }
-        beginDictation()
+        beginDictation(commandMode: false)
     }
 
     /// Releases Wispr's hotkey first, so its upload starts while our own engines are still
@@ -128,13 +140,23 @@ final class DictationController {
 
     // MARK: - Dictation
 
-    private func beginDictation() {
+    func beginDictation(commandMode: Bool = false) {
         guard case .idle = state else { return }
         state = .starting
         transcript = ""
         holdStarted = Date()
         isComparing = Settings.shared.compareMode
         recorded.removeAll(keepingCapacity: true)
+        self.isCommandMode = commandMode
+
+        if commandMode {
+            self.commandTargetText = TextInjector.readSelectedText()
+            let count = self.commandTargetText?.count ?? 0
+            Log.inject.info("Command Mode started (selected text: \(count) chars)")
+        } else {
+            self.commandTargetText = nil
+        }
+
         engineName = isComparing ? "Comparing…" : Settings.shared.engine.displayName
 
         Task { @MainActor in
@@ -249,17 +271,32 @@ final class DictationController {
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 state = .idle
                 transcript = ""
+                isCommandMode = false
+                commandTargetText = nil
                 return
             }
 
-            let cleaned = Settings.shared.cleanupEnabled
-                ? await activeFormatter.format(raw)
-                : raw
+            let output: String
+            let corrections: [AppliedCorrection]
 
-            // The dictionary runs last, and runs regardless of the cleanup setting. Biasing
-            // only raises the odds of the right word; this is the pass that guarantees it,
-            // so it must not be something the user can accidentally switch off.
-            let (output, corrections) = DictionaryStore.shared.corrector.apply(to: cleaned)
+            if isCommandMode, let target = commandTargetText, !target.isEmpty {
+                let transformed = await activeFormatter.executeCommand(instruction: raw, text: target)
+                output = transformed
+                corrections = []
+                Log.inject.info("Command Mode executed — transformed \(target.count) chars -> \(output.count) chars")
+            } else {
+                let cleaned = Settings.shared.cleanupEnabled
+                    ? await activeFormatter.format(raw)
+                    : raw
+
+                // The dictionary runs last, and runs regardless of the cleanup setting. Biasing
+                // only raises the odds of the right word; this is the pass that guarantees it,
+                // so it must not be something the user can accidentally switch off.
+                let (dictOutput, dictCorrections) = DictionaryStore.shared.corrector.apply(to: cleaned)
+                output = dictOutput
+                corrections = dictCorrections
+            }
+
             if !corrections.isEmpty {
                 Log.speech.info("dictionary · \(corrections.count, privacy: .public) correction(s) applied")
             }
@@ -270,6 +307,8 @@ final class DictationController {
 
             state = .idle
             transcript = ""
+            isCommandMode = false
+            commandTargetText = nil
         }
     }
 
@@ -289,6 +328,8 @@ final class DictationController {
         state = .idle
         transcript = ""
         level = 0
+        isCommandMode = false
+        commandTargetText = nil
     }
 
     private func teardown() async {
@@ -398,11 +439,12 @@ final class DictationController {
         RunLog.record(
             DictationRun(
                 date: releasedAt,
-                engine: engineName,
+                engine: isCommandMode ? "Voice Command" : engineName,
                 audioSeconds: releasedAt.timeIntervalSince(holdStarted),
                 processSeconds: Date().timeIntervalSince(releasedAt),
                 text: text,
-                corrections: corrections.isEmpty ? nil : corrections
+                corrections: corrections.isEmpty ? nil : corrections,
+                mode: isCommandMode ? "command" : "dictation"
             )
         )
         self.holdStarted = nil

@@ -73,6 +73,35 @@ struct FoundationModelFormatter: TextFormatter {
         }
     }
 
+    func executeCommand(instruction: String, text: String) async -> String {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInst = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return trimmedText }
+        guard !trimmedInst.isEmpty else { return await format(trimmedText) }
+
+        guard Self.isAvailable else {
+            Log.speech.info("Foundation model unavailable for command mode — falling back")
+            return await fallback.executeCommand(instruction: trimmedInst, text: trimmedText)
+        }
+
+        do {
+            let transformed = try await withThrowingTaskGroup(of: String.self) { group in
+                group.addTask { try await Self.transform(instruction: trimmedInst, text: trimmedText) }
+                group.addTask {
+                    try await Task.sleep(for: timeout)
+                    throw CleanupError.timedOut
+                }
+                guard let first = try await group.next() else { throw CleanupError.timedOut }
+                group.cancelAll()
+                return first
+            }
+            return transformed
+        } catch {
+            Log.speech.info("Foundation model command failed (\(Self.describe(error), privacy: .public)) — falling back")
+            return await fallback.executeCommand(instruction: trimmedInst, text: trimmedText)
+        }
+    }
+
     /// Every failure here degrades to `RuleBasedFormatter` — the user still gets their
     /// words. This exists to make the *reason* legible in the log, because the cases have
     /// very different meanings: `guardrailViolation` and `refusal` are the model declining
@@ -124,6 +153,36 @@ struct FoundationModelFormatter: TextFormatter {
             )
         )
 
+        return response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func transform(instruction: String, text: String) async throws -> String {
+        let session = LanguageModelSession(instructions: """
+            You are a professional text editing and transformation engine. \
+            The user provides original text and a spoken editing instruction. \
+            Transform the original text according to the instruction.
+
+            Rules:
+            - Return ONLY the transformed text. No preamble, no commentary, no markdown quote wrapping.
+            - Never include conversational responses like "Here is your edited text:".
+            - Follow the instruction faithfully (e.g. format as bullets, change tone, fix grammar, translate, summarize).
+            """)
+
+        let prompt = """
+            Original text:
+            \(text)
+
+            Instruction:
+            \(instruction)
+            """
+
+        let response = try await session.respond(
+            to: prompt,
+            options: GenerationOptions(
+                temperature: 0.2,
+                maximumResponseTokens: 2_000
+            )
+        )
         return response.content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

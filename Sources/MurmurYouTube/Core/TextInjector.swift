@@ -20,6 +20,37 @@ import Foundation
 /// target app, so "the focused element" is still their text field.
 @MainActor
 enum TextInjector {
+    /// Reads the currently selected text in whatever element has keyboard focus.
+    /// Returns nil if there's no selection or AX reading is unavailable.
+    static func readSelectedText() -> String? {
+        let systemWide = AXUIElementCreateSystemWide()
+
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedUIElementAttribute as CFString,
+            &focused
+        ) == .success, let focused else {
+            return nil
+        }
+
+        let element = unsafeDowncast(focused as AnyObject, to: AXUIElement.self)
+
+        var selectedValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            kAXSelectedTextAttribute as CFString,
+            &selectedValue
+        ) == .success, let selectedValue,
+        let str = selectedValue as? String
+        else {
+            return nil
+        }
+
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : str
+    }
+
     static func insert(_ text: String) {
         guard !text.isEmpty else { return }
 

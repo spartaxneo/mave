@@ -180,7 +180,11 @@ private struct MenuContent: View {
     }
 
     var body: some View {
-        Text("Hold \(settings.pushToTalkKey.displayName) to dictate")
+        if let cmdKey = settings.commandModeKey {
+            Text("Hold \(settings.pushToTalkKey.displayName) to dictate · \(cmdKey.displayName) for Command Mode")
+        } else {
+            Text("Hold \(settings.pushToTalkKey.displayName) to dictate")
+        }
 
         Divider()
 
@@ -193,6 +197,19 @@ private struct MenuContent: View {
         )) {
             ForEach(PushToTalkKey.allCases, id: \.self) { key in
                 Text(key.displayName).tag(key)
+            }
+        }
+
+        Picker("Voice Command key", selection: Binding(
+            get: { settings.commandModeKey },
+            set: { key in
+                settings.commandModeKey = key
+                controller.reloadHotkey()
+            }
+        )) {
+            Text("Disabled").tag(PushToTalkKey?.none)
+            ForEach(PushToTalkKey.allCases, id: \.self) { key in
+                Text(key.displayName).tag(Optional(key))
             }
         }
 
@@ -209,9 +226,12 @@ private struct MenuContent: View {
         Toggle("Clean up text", isOn: $settings.cleanupEnabled)
 
         if settings.cleanupEnabled {
-            Toggle("Smart cleanup (on-device AI)", isOn: $settings.smartCleanup)
-                .disabled(!FoundationModelFormatter.isAvailable)
-            if let reason = FoundationModelFormatter.unavailableReason {
+            Picker("Cleanup Tier", selection: $settings.cleanupTier) {
+                ForEach(CleanupTier.allCases, id: \.self) { tier in
+                    Text(tier.displayName).tag(tier)
+                }
+            }
+            if settings.cleanupTier == .appleFoundation, let reason = FoundationModelFormatter.unavailableReason {
                 Text(reason).font(.caption)
             }
         }

@@ -51,14 +51,29 @@ struct HUDView: View {
     }
 
     private var label: String {
+        let prefix = controller.isCommandMode ? "Command: " : ""
         switch controller.state {
-        case .starting: "Listening…"
-        case .listening: controller.transcript.isEmpty ? "Listening…" : controller.transcript
+        case .starting:
+            if controller.isCommandMode {
+                return controller.commandTargetText != nil ? "Command · Speak instruction…" : "No text selected"
+            }
+            return "Listening…"
+        case .listening:
+            if controller.transcript.isEmpty {
+                return controller.isCommandMode ? "Command · Speak instruction…" : "Listening…"
+            }
+            return prefix + controller.transcript
         // Parakeet transcribes in one pass on release, so there's nothing to show until
         // it lands — say what's happening instead of leaving an empty pill.
-        case .finishing: controller.transcript.isEmpty ? "Transcribing…" : controller.transcript
-        case .error(let message): message
-        case .idle: ""
+        case .finishing:
+            if controller.isCommandMode {
+                return "Transforming…"
+            }
+            return controller.transcript.isEmpty ? "Transcribing…" : controller.transcript
+        case .error(let message):
+            return message
+        case .idle:
+            return ""
         }
     }
 }
