@@ -1,0 +1,624 @@
+import React, { Component, type ErrorInfo, useEffect, useMemo, useRef, useState } from "react";
+import { AmbientDock, PendingActionModal, RememberedShimmerBadge, UndoToastBar } from "./components/Modals";
+import { Boot, Conversation, Naming, Preflight, Setup, Waking, presenceFor } from "./screens/Screens";
+import { StartupSequence } from "./screens/StartupSequence";
+import { sound } from "./sound";
+import { CanvasSurface } from "./surfaces/CanvasSurface";
+import { HerComputerSurface, YourComputerSurface } from "./surfaces/ComputerSurfaces";
+import { HomeSurface, SwarmSurface } from "./surfaces/HomeAndSwarm";
+import { InboxSurface } from "./surfaces/InboxSurface";
+import { ConnectorsSurface, EcosystemSurface, MemorySurface, VoiceSurface } from "./surfaces/SettingsSurfaces";
+import type { ActiveSurface, MaveBusState, MaveConfig, MaveState, Surface } from "./types";
+import { INITIAL_BUS, useMave } from "./useMave";
+
+export type { Surface };
+
+const ACTIVE_SURFACES: ActiveSurface[] = [
+  "conversation",
+  "home",
+  "inbox_cascade",
+  "your_computer",
+  "her_computer",
+  "swarm",
+  "made_just_now",
+  "connectors",
+  "voice_picker",
+  "memory",
+  "ecosystem",
+];
+
+export function surfaceFor(state: MaveState, busSurface: ActiveSurface = "conversation"): Exclude<Surface, "startup"> {
+  if (state.connection !== "connected") return "preflight";
+  switch (state.phase) {
+    case "preflight":
+      return "preflight";
+    case "boot":
+      return "boot";
+    case "operator_welcome":
+    case "operator_q1":
+    case "operator_q1_hesitance":
+    case "operator_q2":
+    case "operator_q3":
+      return "setup";
+    case "initiating":
+      return "waking";
+    case "active":
+      return busSurface;
+    case "naming":
+      return "naming";
+    default:
+      if (state.chips.includes("Continue") || state.chips.includes("I love it") || state.chips.includes("Let's pick another") || state.chips.includes("Choose my own...")) return "naming";
+      return busSurface;
+  }
+}
+
+/** Dev-only: `#preview=<phase-or-surface>` renders any Paper screen with rich sample state, no LiveKit needed. */
+function previewFixtures(): { state: MaveState; bus: MaveBusState } | null {
+  const m = /preview=([a-z_0-9]+)/.exec(window.location.hash);
+  if (!m) return null;
+  const key = m[1];
+  const isSurface = ACTIVE_SURFACES.includes(key as ActiveSurface);
+  const naming = key === "naming";
+  const phase = (isSurface || naming || key === "modal_forget" ? "active" : key) as MaveState["phase"];
+
+  const state: MaveState = {
+    connection: "connected",
+    phase,
+    agentState: phase === "active" ? "speaking" : "listening",
+    chips: naming
+      ? ["Continue"]
+      : phase === "operator_q2"
+        ? ["Female", "Male", "Surprise me"]
+        : ["Show me", "Hold on a sec", "Goodnight, MAVE"],
+    work: [
+      { id: "run_101", label: "Clean up inbox newsletters", status: "running" },
+      { id: "run_102", label: "Compare ferries to Sausalito", status: "running" },
+      { id: "run_103", label: "Check SF weather", status: "done" },
+    ],
+    voice: "voice_1_warm",
+    agentName: "MAVE",
+    agentLine: naming
+      ? ""
+      : phase === "operator_q2"
+        ? "Next. Which voice should yours have: female or male?"
+        : "I already went through it. Most of it was newsletters you never open. I kept the ones that made me laugh.",
+    userLine: naming
+      ? ""
+      : phase === "operator_q2"
+        ? "Female, I think."
+        : "Can you look through my email for me?",
+  };
+
+  const bus: MaveBusState = {
+    ...INITIAL_BUS,
+    connected: true,
+    activeSurface: isSurface ? (key as ActiveSurface) : "conversation",
+    runs: state.work,
+    inbox: [
+      {
+        id: "m1",
+        number: 1,
+        sender: "Mom",
+        subject: "Sunday dinner in North Beach?",
+        snippet: "Thinking of making that lemon pasta you love if you're free around six.",
+        received_at: "10m ago",
+        keeper_score: 0.96,
+        is_vip: true,
+        category: "personal",
+        status: "active",
+      },
+      {
+        id: "m2",
+        number: 2,
+        sender: "Erin · Studio",
+        subject: "Final print proofs for the book",
+        snippet: "Attached the warm cream stock samples — let me know which paper feels right.",
+        received_at: "1h ago",
+        keeper_score: 0.88,
+        is_vip: true,
+        category: "work",
+        status: "active",
+      },
+      {
+        id: "m3",
+        number: 3,
+        sender: "Golden Gate Ferry",
+        subject: "Weekend timetable update",
+        snippet: "10:30 AM and 1:45 PM sailings confirmed from Ferry Building Gate B.",
+        received_at: "2h ago",
+        keeper_score: 0.68,
+        is_vip: false,
+        category: "work",
+        status: "active",
+      },
+      {
+        id: "m4",
+        number: 4,
+        sender: "Daily Tech Digest",
+        subject: "47 things you missed this week — unsubscribe",
+        snippet: "Sponsored roundup and flash sale ending tonight.",
+        received_at: "3h ago",
+        keeper_score: 0.12,
+        is_vip: false,
+        category: "newsletter",
+        status: "active",
+      },
+    ],
+    memories: [
+      {
+        id: "mem_1",
+        category: "places",
+        summary: "Watches the fog roll over Ocean Beach when thinking through big decisions.",
+        detail: "Prefers late afternoon with hot coffee.",
+        source: "voice",
+        created_at: Date.now() / 1000 - 86400 * 3,
+      },
+      {
+        id: "mem_2",
+        category: "people",
+        summary: "Mom makes lemon pasta on Sunday nights in North Beach.",
+        detail: "Always mark her emails VIP.",
+        source: "onboarding",
+        created_at: Date.now() / 1000 - 86400 * 5,
+      },
+      {
+        id: "mem_3",
+        category: "promises",
+        summary: "Finish sending Erin feedback on the book proofs before Friday.",
+        detail: "",
+        source: "voice",
+        created_at: Date.now() / 1000 - 3600 * 4,
+      },
+    ],
+    connectors: [
+      { slug: "gmail", label: "Mail", policy: "ask_before_write", connected: true, account_label: "shivam@mave.local", spoken_status: "Mail · asks before sending" },
+      { slug: "googlecalendar", label: "Calendar", policy: "full_access", connected: true, account_label: "Primary", spoken_status: "Calendar · full access" },
+      { slug: "googledrive", label: "Files", policy: "read_only", connected: true, account_label: "Drive", spoken_status: "Files · read only" },
+      { slug: "spotify", label: "Music", policy: "full_access", connected: false, account_label: "", spoken_status: "Music · not connected" },
+      { slug: "stripe", label: "Payments", policy: "ask_every_time", connected: false, account_label: "", spoken_status: "Payments · asks every time" },
+    ],
+    canvas: {
+      title: "Two ferries to Sausalito",
+      subtitle: "Sunny forecast · light breeze",
+      cards: [
+        {
+          kind: "ChoicePairCard",
+          id: "ferry",
+          prompt: "Which boat feels better for Saturday?",
+          left: { title: "10:30 AM", detail: "Quiet morning crossing · coffee on deck", speakablePhrase: "The 10:30" },
+          right: { title: "1:45 PM", detail: "Unhurried morning · golden light back", speakablePhrase: "The 1:45" },
+        },
+        {
+          kind: "AudioSketchCard",
+          id: "sketch",
+          title: "Late Afternoon on the Bay",
+          mood: "Warm piano · 76 bpm",
+          duration: "0:48",
+          actions: [
+            { label: "Play it", speakablePhrase: "Play it", tone: "primary" },
+            { label: "Softer", speakablePhrase: "A little softer" },
+          ],
+        },
+      ],
+    },
+    herComputer: {
+      online: true,
+      resolution: "1920x1080",
+      recentActivity: [
+        { id: "a1", source: "her_computer", title: "Sorted 34 newsletters", detail: "Kept 3 essays you usually read", status: "done", created_at: Date.now() / 1000 - 900 },
+        { id: "a2", source: "her_computer", title: "Checked Sausalito ferry times", detail: "Found 10:30 and 1:45 openings", status: "done", created_at: Date.now() / 1000 - 300 },
+      ],
+    },
+    cua: {
+      ...INITIAL_BUS.cua,
+      connected: true,
+      status: "ready",
+      recentActivity: [
+        { id: "c1", source: "your_computer", title: "Opened Notes · Book Proofs", detail: "Read-only lookup in ~/Documents", status: "done", created_at: Date.now() / 1000 - 240 },
+      ],
+    },
+    pendingAction:
+      key === "modal_forget"
+        ? {
+            id: "pa_preview",
+            source: "memory",
+            title: "Forget this permanently?",
+            summaryLines: ["Places: Watches the fog roll over Ocean Beach."],
+            stakes: "forget",
+            options: [
+              { phrase: "Yes, forget it", choice: "forget" },
+              { phrase: "Keep it", choice: "cancel" },
+            ],
+          }
+        : null,
+  };
+  return { state, bus };
+}
+
+/** Quiet cues that follow what's happening (all synthesized; see sound.ts). */
+function useSoundCues(state: MaveState) {
+  const prev = useRef(state);
+  useEffect(() => {
+    const p = prev.current;
+    prev.current = state;
+    if (p.connection !== "connected" && state.connection === "connected" && state.phase === "active") sound.listen();
+    if (p.connection === "connected" && state.connection !== "connected") sound.disconnect();
+    if (p.phase !== "asleep" && state.phase === "asleep") sound.sleep();
+    if (p.phase === "asleep" && state.phase === "active") sound.wakeUp();
+    const running = (w: MaveState["work"]) => new Set(w.filter((x) => x.status === "running").map((x) => x.id));
+    const before = running(p.work);
+    const now = running(state.work);
+    if ([...now].some((id) => !before.has(id))) sound.workStart();
+    if (state.work.some((w) => w.status === "done" && before.has(w.id))) sound.workDone();
+  }, [state]);
+}
+
+class AppErrorBoundary extends Component<{ children: React.ReactNode }, { hasError: boolean; error: Error | null }> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("MAVE Runtime caught an error:", error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <main className="os1-coral" style={{ display: "grid", placeItems: "center", minHeight: "100vh", padding: 24, textAlign: "center" }}>
+          <div style={{ maxWidth: 440, background: "rgba(0,0,0,0.24)", padding: "24px 28px", borderRadius: 16, color: "var(--paper)" }}>
+            <div style={{ fontSize: 18, fontWeight: 500, marginBottom: 8 }}>MAVE Self-Healing Recovered</div>
+            <p style={{ fontSize: 13, opacity: 0.9, lineHeight: 1.5, margin: "0 0 16px" }}>
+              A temporary render or audio glitch was safely contained without closing MAVE.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false, error: null });
+                window.location.reload();
+              }}
+              style={{
+                background: "var(--paper)",
+                color: "var(--coral-deep)",
+                border: "none",
+                borderRadius: 999,
+                padding: "8px 22px",
+                fontSize: 13,
+                fontWeight: 500,
+                cursor: "pointer",
+              }}
+            >
+              Resume MAVE
+            </button>
+          </div>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function AppContent({ config }: { config: MaveConfig }) {
+  const live = useMave(config);
+  const preview = useMemo(() => previewFixtures(), []);
+  const { levels, connect, say } = live;
+
+  // If running with a #preview= hash, seed live state on mount once so all interactive actions work
+  const seeded = useRef(false);
+  useEffect(() => {
+    if (preview && !seeded.current) {
+      seeded.current = true;
+      live.setState((s) => ({ ...s, ...preview.state }));
+      live.setBus((b) => ({ ...b, ...preview.bus }));
+    }
+  }, [preview, live]);
+
+  const state = live.state;
+  const bus = live.bus;
+  const [booted, setBooted] = useState(() => Boolean(preview) && !window.location.hash.includes("preview=startup"));
+  const [toast, setToast] = useState<string | null>(null);
+  const [dismissedAlertKey, setDismissedAlertKey] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  useSoundCues(state);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 1800);
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        sound.muted = !sound.muted;
+        showToast(sound.muted ? "Sound off" : "Sound on");
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === "Escape") {
+        void live.revokeCua();
+        showToast("Let me drive · all computer access revoked");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [live]);
+
+  const surface: Surface = booted ? surfaceFor(state, bus.activeSurface) : "startup";
+
+  const onSelectSurface = (next: ActiveSurface) => {
+    sound.tap();
+    live.setSurface(next);
+  };
+
+  const onSay = (phrase: string) => {
+    sound.tap();
+    if (preview && (state.phase === "naming" || surface === "naming")) {
+      const greeting =
+        personaGender === "male"
+          ? "I'm MAVE. It's great to meet you. I'm connected to your computer, files, and routines. What should we look at together?"
+          : "I'm MAVE. It's so lovely to meet you. I'm connected to your computer, files, and routines. What should we look at together?";
+      live.setState((s) => ({
+        ...s,
+        phase: "active",
+        agentName: "MAVE",
+        personaGender,
+        voiceGender: personaGender,
+        agentState: "speaking",
+        agentLine: greeting,
+        chips: ["Check my inbox", "What can you do?", "Look at my computer"],
+      }));
+      live.setBus((b) => ({ ...b, activeSurface: "conversation" }));
+      return;
+    }
+    void say(phrase);
+  };
+
+  const mergedRuns = bus.runs.length > 0 ? bus.runs : state.work;
+  const presence = presenceFor(state.agentState, state.phase, mergedRuns);
+  const isPostOnboarding = ACTIVE_SURFACES.includes(surface as ActiveSurface);
+  const personaGender: "male" | "female" = bus.profile?.personaGender ?? bus.voice.personaGender ?? state.personaGender ?? "female";
+
+  const activeAlertKey = bus.guardianAlert?.alert
+    ? `${bus.guardianAlert.alert.title}:${bus.guardianAlert.alert.message}`
+    : null;
+  const showGuardianAlert = Boolean(bus.guardianAlert?.alert && !toast && activeAlertKey !== dismissedAlertKey);
+
+  return (
+    <main className="os1-coral" data-surface={surface} data-phase={state.phase}>
+      {surface === "startup" && <StartupSequence onDone={() => setBooted(true)} />}
+
+      {surface !== "startup" && (
+        <div key={surface} className="os1-surface">
+          {surface === "preflight" && (
+            <Preflight
+              config={config}
+              onBegin={(name, storageDir) => void connect(name, storageDir)}
+              busy={state.connection === "connecting"}
+              error={state.error}
+              installerStatus={state.installerStatus}
+              installerPercent={state.installerPercent}
+              installerMessage={state.installerMessage}
+              installerReady={state.installerReady}
+              onCleanAndRetry={live.cleanAndRetry}
+            />
+          )}
+          {surface === "boot" && (
+            <Boot
+              levels={levels}
+              installerStatus={state.installerStatus}
+              installerPercent={state.installerPercent}
+              installerComponent={state.installerComponent}
+              installerComponentLabel={state.installerComponentLabel}
+              installerMessage={state.installerMessage}
+              installerEtaSeconds={state.installerEtaSeconds}
+              bootStartedAt={state.bootStartedAt}
+              error={state.error}
+              onCleanAndRetry={live.cleanAndRetry}
+            />
+          )}
+          {surface === "setup" && <Setup state={state} levels={levels} onSay={onSay} />}
+          {surface === "waking" && <Waking levels={levels} />}
+          {surface === "naming" && <Naming state={state} onSay={onSay} />}
+
+          {surface === "conversation" && (
+            <Conversation
+              state={{ ...state, work: mergedRuns }}
+              levels={levels}
+              onSay={onSay}
+              onOpenSwarm={() => onSelectSurface("swarm")}
+            />
+          )}
+          {surface === "home" && (
+            <HomeSurface
+              runs={mergedRuns}
+              mood={bus.mood}
+              presence={presence}
+              levels={levels}
+              agentName={state.agentName}
+              onOpenSurface={onSelectSurface}
+              onSay={onSay}
+            />
+          )}
+          {surface === "swarm" && (
+            <SwarmSurface
+              runs={mergedRuns}
+              personaGender={personaGender}
+              onSay={onSay}
+              onBack={() => onSelectSurface("conversation")}
+              onStartRun={live.startRun}
+              onStopRun={live.stopRun}
+              onClearDone={live.clearDoneRuns}
+              onDeleteRun={live.deleteRun}
+            />
+          )}
+          {surface === "inbox_cascade" && (
+            <InboxSurface
+              items={bus.inbox}
+              compact={bus.mood.compactMode}
+              onAction={(action, payload) => live.dispatchAction({ target: "inbox", action, payload })}
+              onOpenSurface={onSelectSurface}
+              onBack={() => onSelectSurface("conversation")}
+            />
+          )}
+          {surface === "your_computer" && (
+            <YourComputerSurface
+              cua={bus.cua}
+              config={config}
+              onRevoke={() => {
+                void live.revokeCua();
+                showToast("Let me drive · revoked");
+              }}
+              onBack={() => onSelectSurface("conversation")}
+            />
+          )}
+          {surface === "her_computer" && (
+            <HerComputerSurface
+              herComputer={bus.herComputer}
+              config={config}
+              personaGender={personaGender}
+              fetchVncSession={live.fetchVncSession}
+              onBack={() => onSelectSurface("conversation")}
+              onAction={live.dispatchAction}
+              onSay={onSay}
+            />
+          )}
+          {surface === "made_just_now" && (
+            <CanvasSurface
+              canvas={bus.canvas}
+              compact={bus.mood.compactMode}
+              onSay={(phrase) => {
+                sound.tap();
+                if (!/^(back to talking|show |open )/i.test(phrase.trim())) {
+                  void live.dispatchAction({ phrase, target: "canvas", action: phrase });
+                }
+                void say(phrase);
+              }}
+              onBack={() => onSelectSurface("conversation")}
+            />
+          )}
+          {surface === "connectors" && (
+            <ConnectorsSurface
+              connectors={bus.connectors}
+              personaGender={personaGender}
+              onUpdate={(slug, patch) => void live.updateConnector(slug, patch)}
+              onConnect={live.connectConnector}
+              onBack={() => onSelectSurface("conversation")}
+            />
+          )}
+          {surface === "voice_picker" && (
+            <VoiceSurface
+              voice={bus.voice}
+              personaGender={personaGender}
+              onUpdate={(patch) => void live.updateVoice(patch)}
+              onSay={onSay}
+              onBack={() => onSelectSurface("conversation")}
+            />
+          )}
+          {surface === "memory" && (
+            <MemorySurface
+              memories={bus.memories}
+              personaGender={personaGender}
+              onAdd={(category, summary) => void live.addMemory(category, summary)}
+              onForget={(id) => void live.requestForgetMemory(id)}
+              onBack={() => onSelectSurface("conversation")}
+            />
+          )}
+          {surface === "ecosystem" && (
+            <EcosystemSurface config={config} onBack={() => onSelectSurface("conversation")} />
+          )}
+        </div>
+      )}
+
+      {isPostOnboarding && <AmbientDock active={surface as ActiveSurface} onSelect={onSelectSurface} />}
+
+      {bus.pendingAction && (
+        <PendingActionModal
+          action={bus.pendingAction}
+          onRespond={(id, choice) => {
+            sound.tap();
+            void live.respondApproval(id, choice);
+          }}
+        />
+      )}
+
+      {bus.undoToast && (
+        <UndoToastBar
+          toast={bus.undoToast}
+          onUndo={(id) => {
+            sound.tap();
+            void live.undo(id);
+            showToast("Undone");
+          }}
+        />
+      )}
+
+      {bus.rememberedShimmer && !toast && <RememberedShimmerBadge shimmer={bus.rememberedShimmer} />}
+      {showGuardianAlert && bus.guardianAlert?.alert && (
+        <div
+          className="os1-toast"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            maxWidth: 480,
+          }}
+        >
+          <span style={{ fontSize: 13 }}>
+            <strong>{bus.guardianAlert.alert.title}:</strong> {bus.guardianAlert.alert.message}
+          </span>
+          {bus.guardianAlert.alert.actionable_pill && (
+            <button
+              type="button"
+              className="os1-pill-ink primary"
+              onClick={() => {
+                sound.tap();
+                setDismissedAlertKey(activeAlertKey);
+                void say(bus.guardianAlert!.alert!.speakable_phrase);
+              }}
+            >
+              {bus.guardianAlert.alert.actionable_pill}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Dismiss alert"
+            onClick={() => setDismissedAlertKey(activeAlertKey)}
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "var(--paper)",
+              cursor: "pointer",
+              fontSize: 14,
+              padding: "2px 6px",
+              opacity: 0.8,
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {toast && <div className="os1-toast">{toast}</div>}
+    </main>
+  );
+}
+
+export function App({ config }: { config: MaveConfig }) {
+  return (
+    <AppErrorBoundary>
+      <AppContent config={config} />
+    </AppErrorBoundary>
+  );
+}

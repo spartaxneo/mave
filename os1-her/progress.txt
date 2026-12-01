@@ -1,0 +1,29 @@
+# Ralph Loop Progress Log
+
+## Iteration 0 — Swarm Initialization (2026-11-25T19:22:00+05:30)
+- Stopped all running Mave ports (9000, 8787, 7860, 8080 verified closed).
+- Created PRD.md covering R1–R5 across all features, screens, vision, and optimizations.
+- Dispatched 6-member swarm: audio-voice, ui-screens, core-brain, systems-ops, verifier, monitor.
+
+## Iteration 1 — Full-Stack Audit & Fixes (#8–#17)
+- `ui-screens` (#8, #11): Audited & fixed StartupSequence, Preflight, Boot, Setup, Waking, Naming, Conversation, all Paper surfaces, tokens.css, Modals, SpokenLyricsView (`speechProgress`/`speechDurationMs`), Presence, InfinityLoader, and CSP headers; removed Conversation inline textbox so Setup & Conversation remain voice/chip-only.
+- `systems-ops` (#12): Hardened & optimized all 20 automation/guardian/sensory/vision/IoT/mesh modules (`53 passed`).
+- `audio-voice` (#15): Fixed 120Hz `bargeIn` mid-greeting cutoff after `"Hello, Shivam."`, off-thread AudioWorklet mic + MediaRecorder failover, HTMLAudioElement Blob fallback, WebSpeech 700ms pause tolerance, ASR `_mlx_lock` GPU lock + WebM decode, Edge TTS semaphore + circuit breaker + Piper caching (`29 passed`).
+- `core-brain` (#17): Fixed `installer.py` unawaited coroutine `RuntimeWarning` + real byte/RAM/network ETA + fast boot, applied 5 `llm-inference-optimization` rules, added SQLite WAL + persistent vector recall + security hardening in `app.py` (`47 passed`, `-W error::RuntimeWarning`).
+
+## Iteration 2 — Verifier Ralph Loop Catch & Fix (#16, #18–#24)
+- Verifier caught real gaps in #16 & #22 and routed fixes back to owners:
+  - `iot_hub.py` Music playpause AppleScript fallback (#18 — fixed & verified).
+  - `useMave.ts` onboarding `"back"` shortcut leak, MediaRecorder overlap cleanup, async HTMLAudioElement `onerror` stuck state, FileReader `onerror` wedge (#19 — fixed & verified).
+  - `apps/desktop/package.json` `"1.0"` description & `ComputerSurfaces.tsx` screenshot `?token=` / `wsPath` auth (#21 — fixed & verified).
+  - `services/voice/os1_voice/onboarding_script.yaml` `"1.0"` removal (#23 — fixed & `29 passed in 8.72s`).
+  - `app.py` `_spawn_bg` task tracking, `_STANDALONE_MOBILE_HTML` real `MediaRecorder` voice capture + token auth (replacing 2s `setTimeout` stub), `.env.example` `"1.0"` removal (#24 — fixed & `18 passed in 19.56s`).
+
+## Iteration 3 — Final Gate Verification (#25, 2026-11-25T22:18:54+05:30)
+- `services/orchestrator`: `ruff check --select F,E9` passed; `uv run pytest tests/ -v --tb=short -W error::RuntimeWarning` -> `108 passed in 37.15s` (0 failed, 0 skipped, 0 warnings).
+- `services/voice`: `uv run pytest tests/ -v --tb=short -W error::RuntimeWarning` -> `29 passed in 3.79s`.
+- `asr_wispr_flow`: `py_compile` passed cleanly on all 6 modules.
+- `os1-her` UI: `npm run typecheck && npm run build:web` passed (0 errors, 89 Vite modules built in `845ms`).
+- Static audit: Zero `"1.0"` branding, zero dummy stubs, zero leaked charter text in `SOUL.md`, Mave ports `9000`/`8787`/`7860` confirmed stopped (`ZERO_MAVE_PROCS`, no `mlx_lm` on `8080`).
+
+RALPH LOOP COMPLETE — All tasks verified with 0 errors.

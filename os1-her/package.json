@@ -1,0 +1,21 @@
+{
+  "name": "mave",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @os1/desktop",
+    "build": "npm run build -w @os1/desktop",
+    "build:web": "vite build --config apps/desktop/vite.web.config.ts",
+    "dev:web": "vite --config apps/desktop/vite.web.config.ts",
+    "start": "cd services/orchestrator && uv run uvicorn os1_orchestrator.app:app --host 0.0.0.0 --port 9000",
+    "hotreload": "bash ../run_mave.sh 9000",
+    "mave": "bash ../run_mave.sh 9000",
+    "typecheck": "npm run typecheck -w @os1/ui && npm run typecheck -w @os1/desktop"
+  },
+  "devDependencies": {
+    "electron": "^45.4.1"
+  }
+}

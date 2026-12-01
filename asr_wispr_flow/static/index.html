@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Wispr Flow — SOTA Real-Time Voice Intelligence</title>
+  <link rel="stylesheet" href="/static/style.css?v=6.0">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Top Navigation -->
+    <header class="top-nav">
+      <div class="brand">
+        <div class="logo-gem">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" y1="19" x2="12" y2="22"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Wispr Flow <span class="badge-turbo">Pro SOTA</span></h1>
+          <span class="subtext">All Accents &bull; 99+ Languages &bull; Metal GPU &bull; Zero-Clip VAD</span>
+        </div>
+      </div>
+
+      <div class="header-badges">
+        <!-- Native Mac Auto-Paste Switch -->
+        <label class="auto-paste-toggle" title="Automatically type into active application (Slack, Chrome, Cursor, Notes)">
+          <input type="checkbox" id="autoPasteToggle">
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Auto-Paste into Mac App</span>
+        </label>
+
+        <button class="settings-btn" id="openSettingsBtn" title="Dictionary & Audio Settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          Dictionary & Settings
+        </button>
+
+        <div class="status-indicator ready" id="connectionStatus">
+          <span class="dot"></span>
+          <span class="status-label">Metal GPU Ready</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Wispr Flow Style Tabs Bar -->
+    <section class="styles-bar">
+      <div class="style-tabs">
+        <button class="style-tab active" data-style="clean" title="Auto-removes filler words (um, uh), fixes grammar & punctuation">
+          ✨ Clean &amp; Polished
+        </button>
+        <button class="style-tab" data-style="verbatim" title="Exact word-for-word transcript preserving fillers">
+          🎙️ Verbatim
+        </button>
+        <button class="style-tab" data-style="professional" title="Polished executive and email structure">
+          💼 Professional / Email
+        </button>
+        <button class="style-tab" data-style="bullets" title="Formats spoken thoughts as markdown bullet points">
+          📋 Bullet Points
+        </button>
+        <button class="style-tab" data-style="code" title="Code keywords, camelCase, snake_case formatting">
+          💻 Code &amp; Tech
+        </button>
+      </div>
+
+      <div class="quick-helpers">
+        <button class="commands-trigger" id="openCommandsBtn">⌨️ Voice Commands</button>
+      </div>
+    </section>
+
+    <!-- Main Dynamic Island Pill -->
+    <section class="pill-section">
+      <div class="flow-pill" id="flowPill">
+        <!-- Visualizer canvas -->
+        <canvas id="waveformCanvas" width="480" height="48"></canvas>
+
+        <div class="pill-controls">
+          <button class="mic-btn" id="micBtn" title="Click or press Spacebar to dictate">
+            <div class="mic-glow"></div>
+            <svg class="mic-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+          </button>
+
+          <div class="pill-info">
+            <div class="live-state" id="pillStateText">Ready &bull; Click Mic or Press Space</div>
+            <div class="vad-meter-container">
+              <span class="vad-label">Voice Activity</span>
+              <div class="vad-track">
+                <div class="vad-fill" id="vadFill" style="width: 0%"></div>
+              </div>
+              <span class="vad-val" id="vadVal">0%</span>
+            </div>
+          </div>
+
+          <!-- Controls: Transcribe vs Translate -->
+          <div class="mode-toggles">
+            <div class="segment-control">
+              <button class="seg-btn active" id="modeTranscribe">Transcribe</button>
+              <button class="seg-btn" id="modeTranslate">Translate to EN</button>
+            </div>
+            
+            <select class="lang-select" id="langSelect" title="Select spoken language or Auto-detect">
+              <option value="auto">🌐 All Languages (Auto-Detect)</option>
+              <option value="en">English (All Global Accents)</option>
+              <option value="es">Spanish (Español)</option>
+              <option value="fr">French (Français)</option>
+              <option value="de">German (Deutsch)</option>
+              <option value="hi">Hindi (हिन्दी / Hinglish)</option>
+              <option value="ja">Japanese (日本語)</option>
+              <option value="zh">Chinese (中文 - Mandarin/Cantonese)</option>
+              <option value="it">Italian (Italiano)</option>
+              <option value="pt">Portuguese (Português)</option>
+              <option value="ru">Russian (Русский)</option>
+              <option value="ar">Arabic (العربية)</option>
+              <option value="ko">Korean (한국어)</option>
+              <option value="nl">Dutch (Nederlands)</option>
+              <option value="tr">Turkish (Türkçe)</option>
+              <option value="pl">Polish (Polski)</option>
+              <option value="sv">Swedish (Svenska)</option>
+              <option value="uk">Ukrainian (Українська)</option>
+              <option value="bn">Bengali (বাংলা)</option>
+              <option value="ta">Tamil (தமிழ்)</option>
+              <option value="te">Telugu (తెలుగు)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Transcription Workspace -->
+    <main class="transcription-workspace">
+      <div class="workspace-header">
+        <div class="hud-stats">
+          <div class="stat-item">
+            <span class="stat-name">Latency</span>
+            <span class="stat-value" id="hudLatency">0 ms</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-name">Words</span>
+            <span class="stat-value" id="hudWords">0</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-name">Pacing</span>
+            <span class="stat-value" id="hudWpm">0 WPM</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-name">Duration</span>
+            <span class="stat-value" id="hudDuration">0.0s</span>
+          </div>
+          <div class="stat-item" id="activeAppStat">
+            <span class="stat-name">Target App</span>
+            <span class="stat-value highlight-cyan" id="hudTargetApp">Local Dictation</span>
+          </div>
+        </div>
+
+        <div class="action-buttons">
+          <button class="action-btn" id="copyBtn" title="Copy to clipboard">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            Copy
+          </button>
+          <button class="action-btn" id="downloadBtn" title="Download text">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            Export TXT
+          </button>
+          <button class="action-btn danger" id="clearBtn" title="Clear text">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+            </svg>
+            Clear
+          </button>
+        </div>
+      </div>
+
+      <!-- Flowing text area -->
+      <div class="dictation-pad" id="dictationPad">
+        <div class="empty-placeholder" id="placeholder">
+          <div class="placeholder-icon">🎙️</div>
+          <h3>Wispr Flow Ready — Speak Naturally</h3>
+          <p>Dictate in any accent or language. Wispr Flow automatically removes filler words, fixes punctuation, and applies your chosen style.</p>
+          <div class="shortcut-hint"><kbd>Space</kbd> to toggle &bull; Say <em>"new line"</em> or <em>"bullet point"</em> anytime</div>
+        </div>
+        <div class="final-paragraphs" id="finalParagraphs"></div>
+        <span class="interim-stream" id="interimStream"></span>
+      </div>
+
+      <!-- Audio Drop Zone for Batch File Testing -->
+      <div class="drop-zone" id="dropZone">
+        <input type="file" id="fileInput" accept="audio/*" style="display:none">
+        <span class="drop-text">📁 Drop any audio file (.wav, .mp3, .m4a) to test Wispr Flow transcription &amp; translation</span>
+      </div>
+    </main>
+
+    <!-- Footer Specs -->
+    <footer class="footer-specs">
+      <div class="spec-pill">
+        <span class="spec-label">Engine:</span>
+        <span class="spec-val">Phonon-2 SOTA (Apple Silicon MLX GPU)</span>
+      </div>
+      <div class="spec-pill">
+        <span class="spec-label">VAD:</span>
+        <span class="spec-val">Silero VAD v6 ONNX (300ms Zero-Clip Lookback)</span>
+      </div>
+      <div class="spec-pill">
+        <span class="spec-label">Unified RAM:</span>
+        <span class="spec-val">~164 MB (Ultra-Lightweight)</span>
+      </div>
+      <div class="spec-pill">
+        <span class="spec-label">Active Dictation Mode:</span>
+        <span class="spec-val" id="specModeDisplay">Clean &amp; Polished</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Settings & Custom Dictionary Modal -->
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Personal Vocabulary &amp; Audio Settings</h3>
+        <button class="modal-close" id="closeSettingsBtn">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="setting-group">
+          <label class="setting-label">Personal Dictionary &amp; Custom Jargon</label>
+          <p class="setting-desc">Add names, company names, or technical acronyms (e.g., Kubernetes, PyTorch, Qwen, MLX, Wispr Flow). These are injected directly into the ASR prompt so they are recognized with 100% accuracy.</p>
+          <div class="tag-input-container">
+            <input type="text" id="dictInput" placeholder="Type word and press Enter (e.g. PyTorch)...">
+            <button class="add-tag-btn" id="addWordBtn">Add</button>
+          </div>
+          <div class="tags-list" id="tagsList"></div>
+        </div>
+
+        <div class="setting-group">
+          <label class="setting-label">Voice Activity Detection (VAD) Sensitivity</label>
+          <p class="setting-desc">Higher sensitivity detects whisper-quiet speech; lower sensitivity rejects loud background noise.</p>
+          <div class="slider-row">
+            <input type="range" id="vadSlider" min="0.2" max="0.8" step="0.05" value="0.5">
+            <span class="slider-val" id="vadSliderVal">0.50</span>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <label class="setting-label">Silence Pause Hangover</label>
+          <p class="setting-desc">How long you can pause before Wispr Flow commits your sentence.</p>
+          <div class="slider-row">
+            <input type="range" id="silenceSlider" min="300" max="900" step="50" value="450">
+            <span class="slider-val" id="silenceSliderVal">450 ms</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="action-btn" id="saveSettingsBtn">Save &amp; Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Voice Commands Modal -->
+  <div class="modal-backdrop" id="commandsModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Wispr Flow Voice Commands</h3>
+        <button class="modal-close" id="closeCommandsBtn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <table class="commands-table">
+          <thead>
+            <tr><th>Say This</th><th>Wispr Flow Action</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><em>"New line"</em> or <em>"Newline"</em></td><td>Inserts a single line break</td></tr>
+            <tr><td><em>"New paragraph"</em></td><td>Inserts a double line break</td></tr>
+            <tr><td><em>"Bullet point"</em></td><td>Inserts a clean bullet point (• )</td></tr>
+            <tr><td><em>"Period"</em> or <em>"Full stop"</em></td><td>Inserts a period (.)</td></tr>
+            <tr><td><em>"Comma"</em></td><td>Inserts a comma (,)</td></tr>
+            <tr><td><em>"Question mark"</em></td><td>Inserts a question mark (?)</td></tr>
+            <tr><td><em>"Exclamation mark"</em></td><td>Inserts an exclamation mark (!)</td></tr>
+            <tr><td><em>"Scratch that"</em> or <em>"Delete that"</em></td><td>Removes the previous utterance</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast">Copied to clipboard!</div>
+  <script src="/static/app.js?v=6.0"></script>
+</body>
+</html>

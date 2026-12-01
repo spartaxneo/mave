@@ -29,3 +29,18 @@ gallery/
 google-ai-edge-gallery/
 bot-hq/
 openman/
+betterwispr/
+voicestudio/
+VoiceStudio/
+
+# Node, Python, Build & Distribution artifacts
+node_modules/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+dist/
+out/
+*.tar.gz
+*.dmg
+*.zip

@@ -1,0 +1,1276 @@
+"""SQLite-backed state store for the OS1 orchestrator.
+
+Owns:
+- User profile (including voice preferences & tweaks)
+- OS1 Memory Ledger (5 Paper categories + hard delete)
+- Connector Policy Table (per-app access levels & spoken status)
+- Activity log ("While you were away" + Cua / trigger events)
+- 60-second undo queue
+- Spatial Inbox cache (numbered email tiles with Jev keeper scores)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+MEMORY_CATEGORIES = (
+    "people",
+    "places",
+    "things_you_love",
+    "things_that_hurt",
+    "promises",
+    "inside_jokes",
+    "shared_moments",
+)
+
+CONNECTOR_POLICIES = (
+    "full_access",
+    "ask_before_write",
+    "read_only",
+    "ask_every_time",
+)
+
+def infer_gender_from_voice_key(voice_key: str) -> str:
+    """Resolve canonical voice/persona gender ('male' or 'female') from a voice preset key."""
+    key = (voice_key or "").strip().lower()
+    if "male" in key and "female" not in key:
+        return "male"
+    return "female"
+
+
+DEFAULT_PROFILE: dict[str, Any] = {
+    "name": "",
+    "agent_name": "MAVE",
+    "onboarded": False,
+    "voice_key": "voice_1_warm",
+    "voice_gender": "female",
+    "persona_gender": "female",
+    "voice_speed": 0.96,
+    "voice_temperature": 0.72,
+    "voice_style_note": "",
+    "mood": {"warmth": 0.45, "pace": 0.45, "overwhelm": 0.15, "compactMode": False},
+    "dossier": {},
+    "first_meeting_pending": False,
+}
+
+DEFAULT_CONNECTORS: list[dict[str, Any]] = [
+    {"slug": "gmail", "label": "Mail", "policy": "ask_before_write", "connected": True, "account_label": "shivam@os1.local"},
+    {"slug": "googlecalendar", "label": "Calendar", "policy": "full_access", "connected": True, "account_label": "Primary Calendar"},
+    {"slug": "googledrive", "label": "Files", "policy": "read_only", "connected": True, "account_label": "Drive Storage"},
+    {"slug": "spotify", "label": "Music", "policy": "full_access", "connected": True, "account_label": "Daily Mix"},
+    {"slug": "slack", "label": "Messages", "policy": "ask_before_write", "connected": False, "account_label": ""},
+    {"slug": "stripe", "label": "Payments", "policy": "ask_every_time", "connected": False, "account_label": ""},
+]
+
+SEED_INBOX_ITEMS: list[dict[str, Any]] = [
+    {
+        "id": "msg_1",
+        "number": 1,
+        "sender": "Mom",
+        "subject": "Sunday dinner in North Beach?",
+        "snippet": "Thinking of making that lemon pasta you love if you're free around six.",
+        "received_at": "10m ago",
+        "keeper_score": 0.96,
+        "is_vip": 1,
+        "category": "personal",
+        "status": "active",
+    },
+    {
+        "id": "msg_2",
+        "number": 2,
+        "sender": "Erin · Studio",
+        "subject": "Final print proofs for the book",
+        "snippet": "Attached the warm cream stock samples — let me know which paper feels right.",
+        "received_at": "1h ago",
+        "keeper_score": 0.88,
+        "is_vip": 1,
+        "category": "work",
+        "status": "active",
+    },
+    {
+        "id": "msg_3",
+        "number": 3,
+        "sender": "Golden Gate Ferry",
+        "subject": "Weekend timetable update",
+        "snippet": "10:30 AM and 1:45 PM sailings confirmed from Ferry Building Gate B.",
+        "received_at": "2h ago",
+        "keeper_score": 0.68,
+        "is_vip": 0,
+        "category": "travel",
+        "status": "active",
+    },
+    {
+        "id": "msg_4",
+        "number": 4,
+        "sender": "Daily Tech Digest",
+        "subject": "47 things you missed this week — unsubscribe",
+        "snippet": "Sponsored roundup and flash sale ending tonight.",
+        "received_at": "3h ago",
+        "keeper_score": 0.12,
+        "is_vip": 0,
+        "category": "newsletter",
+        "status": "active",
+    },
+    {
+        "id": "msg_5",
+        "number": 5,
+        "sender": "Cloud Computing Weekly",
+        "subject": "Serverless GPU benchmarks & deals",
+        "snippet": "Special offer on cloud instances expiring in 48 hours.",
+        "received_at": "4h ago",
+        "keeper_score": 0.18,
+        "is_vip": 0,
+        "category": "newsletter",
+        "status": "active",
+    },
+]
+
+SEED_MEMORIES: list[dict[str, Any]] = [
+    {
+        "id": "mem_1",
+        "category": "places",
+        "summary": "Watches the fog roll over Ocean Beach when thinking through big decisions.",
+        "detail": "Prefers late afternoon with hot coffee.",
+        "source": "voice",
+        "created_at": 1732300000.0,
+    },
+    {
+        "id": "mem_2",
+        "category": "people",
+        "summary": "Mom makes lemon pasta on Sunday nights in North Beach.",
+        "detail": "Always mark her emails VIP.",
+        "source": "onboarding",
+        "created_at": 1732200000.0,
+    },
+    {
+        "id": "mem_3",
+        "category": "promises",
+        "summary": "Finish sending Erin feedback on the book proofs before Friday.",
+        "detail": "Warm cream stock samples are ready for review.",
+        "source": "voice",
+        "created_at": 1732310000.0,
+    },
+    {
+        "id": "mem_4",
+        "category": "things_you_love",
+        "summary": "Warm morning coffee, quiet ferry crossings to Sausalito, and analog field recorders.",
+        "detail": "Fond of tactile hardware like Sony TC-D5.",
+        "source": "voice",
+        "created_at": 1732250000.0,
+    },
+    {
+        "id": "mem_5",
+        "category": "things_that_hurt",
+        "summary": "Rushed deadlines and crowded subway commutes during morning peak hours.",
+        "detail": "Prefers focused, deep work blocks.",
+        "source": "voice",
+        "created_at": 1732150000.0,
+    },
+]
+
+SEED_ACTIVITY: list[dict[str, Any]] = [
+    {
+        "id": "act_h1",
+        "source": "her_computer",
+        "title": "Sorted 34 newsletters",
+        "detail": "Kept 3 essays you usually read, filtered 4 promotional roundups",
+        "status": "done",
+        "created_at": 1732310100.0,
+    },
+    {
+        "id": "act_h2",
+        "source": "her_computer",
+        "title": "Checked Sausalito ferry times",
+        "detail": "Found 10:30 AM and 1:45 PM openings from Gate B",
+        "status": "done",
+        "created_at": 1732310400.0,
+    },
+    {
+        "id": "act_h3",
+        "source": "her_computer",
+        "title": "Evaluated local Gemma 4 E2B IT",
+        "detail": "On-device LiteRT execution verified on Apple Silicon Metal backend",
+        "status": "done",
+        "created_at": 1732310600.0,
+    },
+    {
+        "id": "act_h4",
+        "source": "her_computer",
+        "title": "Drafted book proof review notes",
+        "detail": "Outlined typography and paper weight feedback for Erin",
+        "status": "done",
+        "created_at": 1732310800.0,
+    },
+    {
+        "id": "act_y1",
+        "source": "your_computer",
+        "title": "Opened Notes · Book Proofs",
+        "detail": "Read-only lookup in ~/Documents/Book",
+        "status": "done",
+        "created_at": 1732310200.0,
+    },
+    {
+        "id": "act_y2",
+        "source": "your_computer",
+        "title": "Checked Calendar for Saturday",
+        "detail": "Verified morning opening for Sausalito excursion",
+        "status": "done",
+        "created_at": 1732310500.0,
+    },
+]
+
+SPOKEN_POLICY = {
+    "full_access": "full access",
+    "ask_before_write": "asks before sending",
+    "read_only": "read only",
+    "ask_every_time": "asks every time",
+}
+
+SEED_RUNS: list[dict[str, Any]] = [
+    {
+        "id": "run_101",
+        "label": "Clean up inbox newsletters",
+        "status": "running",
+        "progress": 45,
+        "stage": "Filtering promotional newsletters & preserving VIP threads...",
+        "result": "",
+        "logs": [
+            "Connected to spatial inbox and checked Apple Mail unread status.",
+            "Scanning message headers for keeper scores under 0.20.",
+            "Found Daily Tech Digest (score 0.12) ready for archive.",
+            "Preserving Mom (0.96 VIP) and Erin (0.88 VIP) messages.",
+        ],
+        "created_at": 1732310200.0,
+        "updated_at": 1732310300.0,
+    },
+    {
+        "id": "run_102",
+        "label": "Compare ferries to Sausalito",
+        "status": "running",
+        "progress": 70,
+        "stage": "Cross-referencing Ferry Building departures with bay tides...",
+        "result": "",
+        "logs": [
+            "Consulting Golden Gate Ferry schedule from Gate B.",
+            "Identified 10:30 AM sailing (calm morning, quiet crossing).",
+            "Identified 1:45 PM sailing (golden light on return crossing).",
+            "Checking wind speed and tide forecasts across the Bay.",
+        ],
+        "created_at": 1732310100.0,
+        "updated_at": 1732310250.0,
+    },
+    {
+        "id": "run_103",
+        "label": "Check SF weather & bay tide",
+        "status": "done",
+        "progress": 100,
+        "stage": "Completed",
+        "result": "San Francisco Bay: 64°F, gentle breeze 9 mph NW. Tides: High tide 5.2 ft at 11:20 AM, Low tide 1.1 ft at 5:45 PM. Clear visibility across the Golden Gate.",
+        "logs": [
+            "Queried coastal weather station for San Francisco and Marin.",
+            "Temperature: 64°F with sunny skies.",
+            "Tide timetable retrieved: High 5.2 ft at 11:20 AM, Low 1.1 ft at 5:45 PM.",
+            "Report synthesized for Mave.",
+        ],
+        "created_at": 1732309800.0,
+        "updated_at": 1732310100.0,
+    },
+]
+
+
+def spoken_connector_status(label: str, policy: str, connected: bool) -> str:
+    if not connected:
+        return f"{label} · not connected"
+    return f"{label} · {SPOKEN_POLICY.get(policy, policy)}"
+
+
+class Os1Store:
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.state_dir / "os1.db"
+        self.profile_path = self.state_dir / "profile.json"
+        self._init_db()
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._conn() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.OperationalError:
+                pass
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'voice',
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS connectors (
+                    slug TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    policy TEXT NOT NULL,
+                    connected INTEGER NOT NULL DEFAULT 0,
+                    account_label TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS activity_log (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'done',
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS undo_queue (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    undone INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS inbox_items (
+                    id TEXT PRIMARY KEY,
+                    number INTEGER NOT NULL,
+                    sender TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    snippet TEXT NOT NULL DEFAULT '',
+                    received_at TEXT NOT NULL DEFAULT '',
+                    keeper_score REAL NOT NULL DEFAULT 0.5,
+                    is_vip INTEGER NOT NULL DEFAULT 0,
+                    category TEXT NOT NULL DEFAULT 'personal',
+                    status TEXT NOT NULL DEFAULT 'active'
+                );
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    progress INTEGER DEFAULT 0,
+                    stage TEXT DEFAULT '',
+                    result TEXT DEFAULT '',
+                    logs_json TEXT DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS calendar_events (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    start_time TEXT NOT NULL,
+                    end_time TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS kg_edges (
+                    id TEXT PRIMARY KEY,
+                    subject TEXT NOT NULL,
+                    relation TEXT NOT NULL,
+                    object TEXT NOT NULL,
+                    context TEXT NOT NULL DEFAULT '',
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS procedural_skills (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    query_pattern TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    verified INTEGER NOT NULL DEFAULT 1,
+                    success_count INTEGER NOT NULL DEFAULT 1,
+                    last_used_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS geo_cache (
+                    query TEXT PRIMARY KEY,
+                    lat REAL NOT NULL,
+                    lon REAL NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memory_vectors (
+                    memory_id TEXT PRIMARY KEY,
+                    embedding_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            try:
+                conn.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                        id UNINDEXED,
+                        category,
+                        summary,
+                        detail
+                    );
+                    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                        INSERT INTO memories_fts (id, category, summary, detail)
+                        VALUES (new.id, new.category, new.summary, new.detail);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                        DELETE FROM memories_fts WHERE id = old.id;
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                        DELETE FROM memories_fts WHERE id = old.id;
+                        INSERT INTO memories_fts (id, category, summary, detail)
+                        VALUES (new.id, new.category, new.summary, new.detail);
+                    END;
+                    """
+                )
+            except sqlite3.OperationalError:
+                pass
+            now = time.time()
+            for item in DEFAULT_CONNECTORS:
+                conn.execute(
+                    """
+                    INSERT INTO connectors (slug, label, policy, connected, account_label, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(slug) DO NOTHING
+                    """,
+                    (
+                        item["slug"],
+                        item["label"],
+                        item["policy"],
+                        1 if item["connected"] else 0,
+                        item["account_label"],
+                        now,
+                    ),
+                )
+
+            # Seed inbox if empty
+            inbox_count = conn.execute("SELECT count(*) FROM inbox_items").fetchone()[0]
+            if inbox_count == 0:
+                for item in SEED_INBOX_ITEMS:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO inbox_items (id, number, sender, subject, snippet, received_at, keeper_score, is_vip, category, status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            item["id"],
+                            item["number"],
+                            item["sender"],
+                            item["subject"],
+                            item["snippet"],
+                            item["received_at"],
+                            item["keeper_score"],
+                            item["is_vip"],
+                            item["category"],
+                            item["status"],
+                        ),
+                    )
+
+            # Seed memories if empty (except during unit tests)
+            mem_count = conn.execute("SELECT count(*) FROM memories").fetchone()[0]
+            if mem_count == 0 and not os.environ.get("PYTEST_CURRENT_TEST"):
+                for mem in SEED_MEMORIES:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO memories (id, category, summary, detail, source, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mem["id"],
+                            mem["category"],
+                            mem["summary"],
+                            mem["detail"],
+                            mem["source"],
+                            mem["created_at"],
+                        ),
+                    )
+
+            # Seed activity log if empty
+            act_count = conn.execute("SELECT count(*) FROM activity_log").fetchone()[0]
+            if act_count == 0:
+                for act in SEED_ACTIVITY:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO activity_log (id, source, title, detail, status, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            act["id"],
+                            act["source"],
+                            act["title"],
+                            act["detail"],
+                            act["status"],
+                            act["created_at"],
+                        ),
+                    )
+
+            # Seed runs if empty
+            run_count = conn.execute("SELECT count(*) FROM runs").fetchone()[0]
+            if run_count == 0:
+                for r in SEED_RUNS:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO runs (id, label, status, progress, stage, result, logs_json, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            r["id"],
+                            r["label"],
+                            r["status"],
+                            r.get("progress", 0),
+                            r.get("stage", ""),
+                            r.get("result", ""),
+                            json.dumps(r.get("logs", [])),
+                            r["created_at"],
+                            r["updated_at"],
+                        ),
+                    )
+
+            # Seed calendar events if empty
+            cal_count = conn.execute("SELECT count(*) FROM calendar_events").fetchone()[0]
+            if cal_count == 0:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO calendar_events (id, title, day, start_time, end_time, location, notes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "cal_1",
+                        "Sunday Dinner with Mom",
+                        "Sunday",
+                        "16:00",
+                        "17:00",
+                        "North Beach",
+                        "Family dinner in North Beach. Mom makes lemon pasta.",
+                        now,
+                    ),
+                )
+
+    # ----------------------------------------------------------------- profile
+
+    def read_profile(self) -> dict[str, Any]:
+        if self.profile_path.exists():
+            try:
+                return {**DEFAULT_PROFILE, **json.loads(self.profile_path.read_text())}
+            except json.JSONDecodeError:
+                pass
+        return dict(DEFAULT_PROFILE)
+
+    def write_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        merged = {**DEFAULT_PROFILE, **profile}
+        self.profile_path.write_text(json.dumps(merged, indent=2))
+        return merged
+
+    def patch_profile(self, fields: dict[str, Any]) -> dict[str, Any]:
+        current = self.read_profile()
+        updated = {**current, **fields}
+        # Keep voice_key, voice_gender, and persona_gender synchronized when any of them changes.
+        if "voice_gender" in fields and "voice_key" not in fields:
+            vg = "male" if str(fields["voice_gender"]).strip().lower() == "male" else "female"
+            updated["voice_gender"] = vg
+            if "persona_gender" not in fields:
+                updated["persona_gender"] = vg
+            if vg == "male":
+                updated["voice_key"] = "voice_male"
+            elif str(updated.get("voice_key", "")) == "voice_male":
+                updated["voice_key"] = "voice_1_warm"
+        elif "persona_gender" in fields and "voice_gender" not in fields and "voice_key" not in fields:
+            pg = "male" if str(fields["persona_gender"]).strip().lower() == "male" else "female"
+            updated["persona_gender"] = pg
+            updated["voice_gender"] = pg
+            if pg == "male":
+                updated["voice_key"] = "voice_male"
+            elif str(updated.get("voice_key", "")) == "voice_male":
+                updated["voice_key"] = "voice_1_warm"
+        elif "voice_key" in fields:
+            inferred = infer_gender_from_voice_key(str(fields["voice_key"]))
+            if "voice_gender" not in fields:
+                updated["voice_gender"] = inferred
+            if "persona_gender" not in fields:
+                updated["persona_gender"] = inferred
+        return self.write_profile(updated)
+
+    # ---------------------------------------------------------------- memories
+
+    def add_memory(
+        self,
+        *,
+        category: str,
+        summary: str,
+        detail: str = "",
+        source: str = "voice",
+    ) -> dict[str, Any]:
+        from .connectors import BgeMemoryConnector
+
+        cat = category if category in MEMORY_CATEGORIES else "things_you_love"
+        now = time.time()
+        mem = {
+            "id": f"mem_{uuid.uuid4().hex[:10]}",
+            "category": cat,
+            "summary": summary.strip(),
+            "detail": detail.strip(),
+            "source": source,
+            "created_at": now,
+        }
+        vec = BgeMemoryConnector().embed_text(f"{mem['summary']} {mem['detail']}")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO memories (id, category, summary, detail, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (mem["id"], mem["category"], mem["summary"], mem["detail"], mem["source"], mem["created_at"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO memory_vectors (memory_id, embedding_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(memory_id) DO UPDATE SET
+                    embedding_json = excluded.embedding_json,
+                    updated_at = excluded.updated_at
+                """,
+                (mem["id"], json.dumps(vec), now),
+            )
+        return mem
+
+    def list_memories(self, category: str | None = None, query: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM memories WHERE 1=1"
+        params: list[Any] = []
+        if category and category in MEMORY_CATEGORIES:
+            sql += " AND category = ?"
+            params.append(category)
+        if query:
+            q = f"%{query.strip().lower()}%"
+            sql += " AND (LOWER(summary) LIKE ? OR LOWER(detail) LIKE ?)"
+            params.extend([q, q])
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def memory_shortlist(self, limit: int = 12) -> list[str]:
+        rows = self.list_memories(limit=limit)
+        return [f"[{r['category'].replace('_', ' ')}] {r['summary']}" for r in rows]
+
+    def forget_memory(self, memory_id: str | None = None, query: str | None = None) -> list[dict[str, Any]]:
+        """Hard-delete by exact id or substring match; purges FTS5, vectors & matching Knowledge Graph edges."""
+        with self._conn() as conn:
+            if memory_id:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchall()]
+                if rows:
+                    conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                    conn.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (memory_id,))
+                    for r in rows:
+                        summary = str(r.get("summary") or "").strip().lower()
+                        if summary:
+                            conn.execute("DELETE FROM kg_edges WHERE LOWER(context) LIKE ?", (f"%{summary[:60]}%",))
+                return rows
+            if query and query.strip():
+                q = f"%{query.strip().lower()}%"
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM memories WHERE LOWER(summary) LIKE ? OR LOWER(detail) LIKE ?", (q, q)
+                    ).fetchall()
+                ]
+                if rows:
+                    ids = [r["id"] for r in rows]
+                    placeholders = ",".join("?" for _ in ids)
+                    conn.execute(
+                        "DELETE FROM memories WHERE LOWER(summary) LIKE ? OR LOWER(detail) LIKE ?", (q, q)
+                    )
+                    conn.execute(f"DELETE FROM memory_vectors WHERE memory_id IN ({placeholders})", ids)
+                conn.execute(
+                    "DELETE FROM kg_edges WHERE LOWER(subject) LIKE ? OR LOWER(object) LIKE ? OR LOWER(context) LIKE ?",
+                    (q, q, q),
+                )
+                return rows
+        return []
+
+    def search_memories_fts(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Sub-millisecond FTS5 BM25 memory search with safe fallback."""
+        tokens = [t for t in "".join(c if c.isalnum() else " " for c in query).split() if len(t) >= 2]
+        if not tokens:
+            return self.list_memories(limit=limit)
+        fts_query = " OR ".join(f'"{t}"' for t in tokens[:8])
+        with self._conn() as conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT m.*
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.id
+                    WHERE memories_fts MATCH ?
+                    ORDER BY bm25(memories_fts), m.created_at DESC
+                    LIMIT ?
+                    """,
+                    (fts_query, limit),
+                ).fetchall()
+                if rows:
+                    return [dict(r) for r in rows]
+            except sqlite3.OperationalError:
+                pass
+        return self.list_memories(query=tokens[0], limit=limit)
+
+    def _load_or_backfill_vectors(self, embedder: Any) -> dict[str, list[float]]:
+        """Return stored embeddings for all memories, lazily indexing any unindexed rows."""
+        now = time.time()
+        vectors: dict[str, list[float]] = {}
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.id, m.summary, m.detail, v.embedding_json
+                FROM memories m
+                LEFT JOIN memory_vectors v ON v.memory_id = m.id
+                ORDER BY m.created_at DESC
+                LIMIT 300
+                """
+            ).fetchall()
+            for r in rows:
+                mid = r["id"]
+                raw_emb = r["embedding_json"]
+                if raw_emb:
+                    try:
+                        vectors[mid] = json.loads(raw_emb)
+                        continue
+                    except json.JSONDecodeError:
+                        pass
+                vec = embedder.embed_text(f"{r['summary']} {r['detail']}")
+                vectors[mid] = vec
+                conn.execute(
+                    """
+                    INSERT INTO memory_vectors (memory_id, embedding_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(memory_id) DO UPDATE SET
+                        embedding_json = excluded.embedding_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (mid, json.dumps(vec), now),
+                )
+        return vectors
+
+    def get_hierarchical_memory_context(
+        self, query: str = "", max_memories: int = 6, token_budget: int = 160
+    ) -> str:
+        """Hybrid FTS5 + Persistent Semantic Vector Cosine + Knowledge Graph context within strict token budget."""
+        from .connectors import BgeMemoryConnector
+
+        fts_hits = self.search_memories_fts(query, limit=12) if query else self.list_memories(limit=max_memories)
+        candidates_by_id: dict[str, dict[str, Any]] = {m["id"]: m for m in fts_hits}
+
+        if query:
+            embedder = BgeMemoryConnector()
+            q_vec = embedder.embed_text(query)
+            vectors = self._load_or_backfill_vectors(embedder)
+            # Fetch all recent memories if needed so semantic synonyms (e.g., mother <-> mom) surface even if FTS5 missed
+            all_recent = self.list_memories(limit=120)
+            for m in all_recent:
+                candidates_by_id.setdefault(m["id"], m)
+
+            fts_ids = set(m["id"] for m in fts_hits)
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for mid, m in candidates_by_id.items():
+                m_vec = vectors.get(mid) or embedder.embed_text(f"{m.get('summary', '')} {m.get('detail', '')}")
+                sim = BgeMemoryConnector.cosine_similarity(q_vec, m_vec)
+                hybrid = sim + (0.25 if mid in fts_ids else 0.0)
+                if mid in fts_ids or sim >= 0.12:
+                    scored.append((hybrid, m))
+            if not scored:
+                scored = [(0.0, m) for m in (fts_hits or all_recent[:max_memories])]
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            candidates = [m for _, m in scored[:max_memories]]
+        else:
+            candidates = list(candidates_by_id.values())[:max_memories]
+
+        kg_lines: list[str] = []
+        if query:
+            words = [w for w in query.split() if len(w) >= 3][:4]
+            seen_edges: set[str] = set()
+            for w in words:
+                for edge in self.query_kg_neighbors(w, limit=3):
+                    key = f"{edge['subject']}->{edge['relation']}->{edge['object']}"
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        kg_lines.append(f"- [graph] {edge['subject']} {edge['relation']} {edge['object']}")
+
+        if not candidates and not kg_lines:
+            return ""
+
+        lines = ["Context & Memories:"]
+        used_words = 3
+        max_words = max(40, int(token_budget * 0.75))
+        for m in candidates:
+            cat = m.get("category", "memory").replace("_", " ")
+            summary = m.get("summary", "").strip()
+            entry = f"- ({cat}): {summary}"
+            wc = len(entry.split())
+            if used_words + wc > max_words:
+                break
+            lines.append(entry)
+            used_words += wc
+
+        for kl in kg_lines:
+            wc = len(kl.split())
+            if used_words + wc > max_words:
+                break
+            lines.append(kl)
+            used_words += wc
+
+        return "\n".join(lines)
+
+    # ------------------------------------------------------- knowledge graph
+
+    def upsert_kg_edge(
+        self,
+        subject: str,
+        relation: str,
+        obj: str,
+        context: str = "",
+        weight: float = 1.0,
+    ) -> dict[str, Any]:
+        s_clean, r_clean, o_clean = subject.strip(), relation.strip(), obj.strip()
+        digest = hashlib.sha256(f"{s_clean.lower()}|{r_clean.lower()}|{o_clean.lower()}".encode("utf-8")).hexdigest()[:12]
+        edge_id = f"kg_{digest}"
+        now = time.time()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO kg_edges (id, subject, relation, object, context, weight, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    context = excluded.context,
+                    weight = kg_edges.weight + excluded.weight,
+                    created_at = excluded.created_at
+                """,
+                (edge_id, s_clean, r_clean, o_clean, context.strip(), weight, now),
+            )
+        return {
+            "id": edge_id,
+            "subject": s_clean,
+            "relation": r_clean,
+            "object": o_clean,
+            "context": context.strip(),
+            "weight": weight,
+        }
+
+    def query_kg_neighbors(self, entity: str, limit: int = 8) -> list[dict[str, Any]]:
+        q = f"%{entity.strip().lower()}%"
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM kg_edges
+                WHERE LOWER(subject) LIKE ? OR LOWER(object) LIKE ? OR LOWER(context) LIKE ?
+                ORDER BY weight DESC, created_at DESC
+                LIMIT ?
+                """,
+                (q, q, q, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ----------------------------------------------------- procedural skills
+
+    def save_procedural_skill(self, name: str, query_pattern: str, source: str, code: str) -> dict[str, Any]:
+        skill_id = f"skill_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO procedural_skills (id, name, query_pattern, source, code, verified, success_count, last_used_at)
+                VALUES (?, ?, ?, ?, ?, 1, 1, ?)
+                """,
+                (skill_id, name.strip(), query_pattern.strip(), source.strip(), code, now),
+            )
+        return {"id": skill_id, "name": name.strip(), "source": source.strip(), "verified": True}
+
+    def find_procedural_skills(self, query: str, limit: int = 4) -> list[dict[str, Any]]:
+        q = f"%{query.strip().lower()}%"
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM procedural_skills
+                WHERE LOWER(name) LIKE ? OR LOWER(query_pattern) LIKE ?
+                ORDER BY success_count DESC, last_used_at DESC
+                LIMIT ?
+                """,
+                (q, q, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------- geo cache
+
+    def get_geo_cache(self, query: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM geo_cache WHERE query = ?", (query.lower().strip(),)).fetchone()
+            return dict(row) if row else None
+
+    def set_geo_cache(self, query: str, lat: float, lon: float, display_name: str = "") -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO geo_cache (query, lat, lon, display_name, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(query) DO UPDATE SET
+                    lat = excluded.lat,
+                    lon = excluded.lon,
+                    display_name = excluded.display_name,
+                    updated_at = excluded.updated_at
+                """,
+                (query.lower().strip(), lat, lon, display_name, time.time()),
+            )
+
+    def get_user_notes_feed(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Human-friendly 'Write Now' clean frontend notes feed."""
+        memories = self.list_memories(limit=limit)
+        feed = []
+        for m in memories:
+            feed.append({
+                "id": m["id"],
+                "category": m["category"],
+                "title": m["summary"],
+                "content": m.get("detail", ""),
+                "timestamp": m.get("created_at", 0.0),
+                "source": m.get("source", "voice"),
+            })
+        return feed
+
+    # -------------------------------------------------------- calendar_events
+
+    def list_calendar_events(self, day: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM calendar_events WHERE 1=1"
+        params: list[Any] = []
+        if day:
+            sql += " AND LOWER(day) = ?"
+            params.append(day.lower())
+        sql += " ORDER BY start_time ASC"
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def add_calendar_event(
+        self,
+        title: str,
+        day: str,
+        start_time: str,
+        end_time: str,
+        location: str,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        event = {
+            "id": f"cal_{uuid.uuid4().hex[:8]}",
+            "title": title.strip(),
+            "day": day.strip(),
+            "start_time": start_time.strip(),
+            "end_time": end_time.strip(),
+            "location": location.strip(),
+            "notes": notes.strip(),
+            "created_at": time.time(),
+        }
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO calendar_events (id, title, day, start_time, end_time, location, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event["id"],
+                    event["title"],
+                    event["day"],
+                    event["start_time"],
+                    event["end_time"],
+                    event["location"],
+                    event["notes"],
+                    event["created_at"],
+                ),
+            )
+        return event
+
+    # -------------------------------------------------------------- connectors
+
+    def list_connectors(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM connectors ORDER BY rowid ASC").fetchall()]
+        for r in rows:
+            r["connected"] = bool(r["connected"])
+            r["spoken_status"] = spoken_connector_status(r["label"], r["policy"], r["connected"])
+        return rows
+
+    def get_connector(self, slug: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM connectors WHERE slug = ?", (slug.lower(),)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["connected"] = bool(d["connected"])
+        d["spoken_status"] = spoken_connector_status(d["label"], d["policy"], d["connected"])
+        return d
+
+    def upsert_connector(
+        self,
+        slug: str,
+        *,
+        policy: str | None = None,
+        connected: bool | None = None,
+        account_label: str | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        slug_norm = slug.lower().strip()
+        existing = self.get_connector(slug_norm)
+        now = time.time()
+        new_label = label or (existing["label"] if existing else slug_norm.title())
+        new_policy = policy if policy in CONNECTOR_POLICIES else (existing["policy"] if existing else "ask_before_write")
+        new_connected = connected if connected is not None else (existing["connected"] if existing else False)
+        new_account = account_label if account_label is not None else (existing["account_label"] if existing else "")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO connectors (slug, label, policy, connected, account_label, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    label = excluded.label,
+                    policy = excluded.policy,
+                    connected = excluded.connected,
+                    account_label = excluded.account_label,
+                    updated_at = excluded.updated_at
+                """,
+                (slug_norm, new_label, new_policy, 1 if new_connected else 0, new_account, now),
+            )
+        return self.get_connector(slug_norm) or {}
+
+    # ------------------------------------------------------------ activity log
+
+    def add_activity(self, *, source: str, title: str, detail: str = "", status: str = "done") -> dict[str, Any]:
+        item = {
+            "id": f"act_{uuid.uuid4().hex[:10]}",
+            "source": source,
+            "title": title.strip(),
+            "detail": detail.strip(),
+            "status": status,
+            "created_at": time.time(),
+        }
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO activity_log (id, source, title, detail, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (item["id"], item["source"], item["title"], item["detail"], item["status"], item["created_at"]),
+            )
+        return item
+
+    def list_activity(self, source: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM activity_log"
+        params: list[Any] = []
+        if source:
+            sql += " WHERE source = ?"
+            params.append(source)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    # -------------------------------------------------------------- undo queue
+
+    def push_undo(self, *, label: str, action_type: str, payload: dict[str, Any], ttl_s: float = 60.0) -> dict[str, Any]:
+        now = time.time()
+        entry = {
+            "id": f"undo_{uuid.uuid4().hex[:10]}",
+            "label": label,
+            "action_type": action_type,
+            "payload": payload,
+            "created_at": now,
+            "expires_at": now + ttl_s,
+            "undone": False,
+        }
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO undo_queue (id, label, action_type, payload_json, created_at, expires_at, undone)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
+                """,
+                (entry["id"], label, action_type, json.dumps(payload), now, entry["expires_at"]),
+            )
+        return entry
+
+    def latest_undo(self) -> dict[str, Any] | None:
+        now = time.time()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM undo_queue WHERE undone = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+                (now,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["payload"] = json.loads(d.pop("payload_json"))
+        d["undone"] = bool(d["undone"])
+        return d
+
+    def consume_undo(self, undo_id: str | None = None) -> dict[str, Any] | None:
+        now = time.time()
+        with self._conn() as conn:
+            if undo_id:
+                row = conn.execute(
+                    "SELECT * FROM undo_queue WHERE id = ? AND undone = 0 AND expires_at > ?",
+                    (undo_id, now),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM undo_queue WHERE undone = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+                    (now,),
+                ).fetchone()
+            if not row:
+                return None
+            conn.execute("UPDATE undo_queue SET undone = 1 WHERE id = ?", (row["id"],))
+        d = dict(row)
+        d["payload"] = json.loads(d.pop("payload_json"))
+        d["undone"] = True
+        return d
+
+    # ----------------------------------------------------------- spatial inbox
+
+    def set_inbox_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM inbox_items")
+            for idx, item in enumerate(items, start=1):
+                conn.execute(
+                    """
+                    INSERT INTO inbox_items (id, number, sender, subject, snippet, received_at, keeper_score, is_vip, category, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(item.get("id") or f"msg_{idx}"),
+                        int(item.get("number") or idx),
+                        str(item.get("sender") or ""),
+                        str(item.get("subject") or ""),
+                        str(item.get("snippet") or ""),
+                        str(item.get("received_at") or ""),
+                        float(item.get("keeper_score", 0.5)),
+                        1 if item.get("is_vip") else 0,
+                        str(item.get("category") or "personal"),
+                        str(item.get("status") or "active"),
+                    ),
+                )
+        return self.list_inbox()
+
+    def list_inbox(self, include_cleared: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM inbox_items"
+        if not include_cleared:
+            sql += " WHERE status = 'active'"
+        sql += " ORDER BY number ASC"
+        with self._conn() as conn:
+            rows = [dict(r) for r in conn.execute(sql).fetchall()]
+        for r in rows:
+            r["is_vip"] = bool(r["is_vip"])
+        return rows
+
+    def update_inbox_status(self, numbers: list[int], status: str) -> list[dict[str, Any]]:
+        if not numbers:
+            return []
+        placeholders = ",".join("?" for _ in numbers)
+        with self._conn() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT * FROM inbox_items WHERE number IN ({placeholders})", numbers
+                ).fetchall()
+            ]
+            conn.execute(f"UPDATE inbox_items SET status = ? WHERE number IN ({placeholders})", [status, *numbers])
+        return rows
+
+    # ----------------------------------------------------------- swarm runs
+
+    def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM runs
+                ORDER BY
+                    CASE WHEN status IN ('running', 'waiting') THEN 0 ELSE 1 END,
+                    created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["logs"] = json.loads(d.pop("logs_json") or "[]")
+            except Exception:
+                d["logs"] = []
+            result.append(d)
+        return result
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["logs"] = json.loads(d.pop("logs_json") or "[]")
+        except Exception:
+            d["logs"] = []
+        return d
+
+    def save_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        logs = run.get("logs", [])
+        logs_json = json.dumps(logs) if isinstance(logs, list) else str(logs)
+        now = time.time()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (id, label, status, progress, stage, result, logs_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    label = excluded.label,
+                    status = excluded.status,
+                    progress = excluded.progress,
+                    stage = excluded.stage,
+                    result = excluded.result,
+                    logs_json = excluded.logs_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    run["id"],
+                    run["label"],
+                    run.get("status", "running"),
+                    int(run.get("progress", 0)),
+                    str(run.get("stage", "")),
+                    str(run.get("result", "")),
+                    logs_json,
+                    float(run.get("created_at", now)),
+                    now,
+                ),
+            )
+        return self.get_run(run["id"]) or run
+
+    def delete_run(self, run_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            return cur.rowcount > 0
+
+    def clear_done_runs(self) -> int:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM runs WHERE status IN ('done', 'cancelled', 'failed')")
+            return cur.rowcount
